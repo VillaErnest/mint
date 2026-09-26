@@ -1,0 +1,25 @@
+# Mint: what the game sells, and how it gets onto Roblox.
+#
+# Copy this to the root of the game repo, then run: lune run scripts/mint --dry-run
+#
+# Needs ROBLOX_API_KEY in .env, generated at create.roblox.com/credentials with
+# developer-products:write and game-passes write scopes for this universe.
+
+[upload]
+# The universe (experience) id, not a place id. Replace before the first run.
+universe_id = 0
+
+[inputs]
+products = "mint-products.luau"
+passes   = "mint-passes.luau"
+lock     = "mint.lock.toml"
+
+[codegen]
+# One module for both, because every caller wants an id and does not care which kind it is.
+output = "src/shared/Modules/Data/Minted.luau"
+
+[graveyard]
+# Things that exist on Roblox and must not be for sale. Roblox has no delete for either, so
+# retiring one means taking it off sale and listing its Roblox id here.
+product_ids = []
+pass_ids = []

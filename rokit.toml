@@ -1,0 +1,4 @@
+[tools]
+lune = "lune-org/lune@0.10.4"
+stylua = "JohnnyMorganz/StyLua@2.4.0"
+selene = "Kampfkarren/selene@0.26.1"
