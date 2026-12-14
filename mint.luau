@@ -9,6 +9,7 @@
 	  lune run scripts/mint --dry-run   see exactly what would happen, touching nothing
 	  lune run scripts/mint             create and patch for real
 	  lune run scripts/mint --force     re-patch every field on everything, ignoring the lock
+	  lune run scripts/mint serve       serve the manifests to the Mint Studio plugin on 127.0.0.1:34890
 
 	MINTING CANNOT BE UNDONE. Roblox has no delete for a developer product or a game pass: the most
 	that can be done to one is take it off sale, which is what the graveyard in mint.toml is for. So
@@ -43,12 +44,21 @@ local BOUNDARY = "----FormBoundaryMint"
 
 local FORCE = false
 local DRY_RUN = false
+local SERVE = false
+local SERVE_PORT = 34890
+local SCRIPT_PATH = "scripts/mint"
 
 for _, arg in process.args do
 	if arg == "--force" then
 		FORCE = true
 	elseif arg == "--dry-run" or arg == "--dry" then
 		DRY_RUN = true
+	elseif arg == "serve" then
+		SERVE = true
+	elseif arg:match("^%-%-port=%d+$") then
+		SERVE_PORT = tonumber(arg:match("%d+")) :: number
+	elseif arg:match("^%-%-script=.+$") then
+		SCRIPT_PATH = arg:match("^%-%-script=(.+)$") :: string
 	end
 end
 
@@ -135,6 +145,381 @@ local function ParseToml(source: string)
 	end
 
 	return config
+end
+
+local MANIFEST_FIELDS =
+	{ "id", "name", "description", "price", "icon", "gift_product_id", "managed_pricing", "roblox_id" }
+local DEFAULT_HEADER = {
+	products = "--[[\n\tThe developer products the game sells. Written by the Mint Studio plugin; `id` is the stable key.\n]]",
+	passes = "--[[\n\tThe game passes the game sells. Written by the Mint Studio plugin; `id` is the stable key.\n]]",
+}
+
+local function JsonResponse(status: number, value: any)
+	return {
+		status = status,
+		headers = { ["Content-Type"] = "application/json" },
+		body = serde.encode("json", value),
+	}
+end
+
+local function ServeConfig()
+	if not fs.isFile(TOML_PATH) then
+		return nil, `{TOML_PATH} not found. Run Mint serve from the repository root.`
+	end
+	return ParseToml(fs.readFile(TOML_PATH)), nil
+end
+
+local function ServePaths(serveConfig: any): { [string]: string }
+	return {
+		products = serveConfig.inputs.products or "mint-products.luau",
+		passes = serveConfig.inputs.passes or "mint-passes.luau",
+		lock = serveConfig.inputs.lock or "mint.lock.toml",
+		output = serveConfig.codegen.output or "src/shared/Modules/Data/Minted.luau",
+	}
+end
+
+local function ReadEntries(path: string): ({ any }?, string?)
+	if not fs.isFile(path) then
+		return {}, nil
+	end
+	local chunkOk, chunk = pcall(luau.load, fs.readFile(path))
+	if not chunkOk then
+		return nil, `could not parse {path}: {chunk}`
+	end
+	local ok, entries = pcall(chunk)
+	if not ok or type(entries) ~= "table" then
+		return nil, `could not load {path}`
+	end
+	return entries, nil
+end
+
+local function ReadLockSnapshot(path: string)
+	local snapshot = {
+		universe = "",
+		ids = { products = {}, passes = {} } :: { [string]: { [string]: number } },
+		metas = { products = {}, passes = {} } :: { [string]: { [string]: { [string]: any } } },
+	}
+	if not fs.isFile(path) then
+		return snapshot
+	end
+
+	local section: string? = nil
+	local current: string? = nil
+	for line in fs.readFile(path):gmatch("[^\n]+") do
+		local heading, key = line:match("^%[(%w+)%.([%w_]+)%]$")
+		if heading and key then
+			section = if heading == "products" or heading == "passes" then heading else nil
+			current = key
+			if section then
+				snapshot.metas[section][key] = {}
+			end
+			continue
+		end
+
+		local field, value = line:match("^([%w_]+)%s*=%s*(.+)$")
+		if not field then
+			continue
+		end
+		value = value:match('^"(.*)"$') or value
+
+		if not section or not current then
+			if field == "universe_id" then
+				snapshot.universe = value
+			end
+			continue
+		end
+
+		if field == "product_id" or field == "game_pass_id" then
+			snapshot.ids[section][current] = tonumber(value) :: number
+		elseif field == "price" or field == "gift_product_id" then
+			snapshot.metas[section][current][field] = tonumber(value)
+		elseif field == "managed_pricing" then
+			snapshot.metas[section][current][field] = value == "true"
+		else
+			snapshot.metas[section][current][field] = value
+		end
+	end
+	return snapshot
+end
+
+local function PendingFields(entry: any, meta: { [string]: any }?): { string }
+	local pending = {}
+	local known = meta or {}
+	if known.name ~= entry.name then
+		table.insert(pending, "name")
+	end
+	if known.description ~= entry.description then
+		table.insert(pending, "description")
+	end
+	if known.price ~= entry.price then
+		table.insert(pending, "price")
+	end
+	if entry.managed_pricing ~= nil and known.managed_pricing ~= entry.managed_pricing then
+		table.insert(pending, "managed_pricing")
+	end
+	if type(entry.icon) == "string" and fs.isFile(entry.icon) then
+		if known.icon ~= serde.hash("sha256", fs.readFile(entry.icon)) then
+			table.insert(pending, "icon")
+		end
+	end
+	return pending
+end
+
+local function ValidateEntries(entries: any): string?
+	if type(entries) ~= "table" then
+		return "entries must be a list"
+	end
+	local seen: { [string]: boolean } = {}
+	for index, entry in entries do
+		if type(entry) ~= "table" then
+			return `entry {index} is not an object`
+		end
+		local id = entry.id
+		if type(id) ~= "string" or not id:match("^[%a_][%w_]*$") then
+			return `entry {index} needs an id made of letters, digits and underscores, not starting with a digit`
+		end
+		if seen[id] then
+			return `'{id}' appears twice`
+		end
+		seen[id] = true
+		if type(entry.name) ~= "string" or entry.name == "" then
+			return `'{id}' needs a name`
+		end
+		if type(entry.description) ~= "string" then
+			return `'{id}' needs a description`
+		end
+		if type(entry.price) ~= "number" or entry.price < 0 or entry.price % 1 ~= 0 then
+			return `'{id}' needs a whole price of 0 or more`
+		end
+		if entry.icon ~= nil and (type(entry.icon) ~= "string" or not fs.isFile(entry.icon)) then
+			return `'{id}' names icon '{tostring(entry.icon)}', which is not a file`
+		end
+		if entry.gift_product_id ~= nil and type(entry.gift_product_id) ~= "string" then
+			return `'{id}' has a gift_product_id that is not a product id`
+		end
+		if entry.managed_pricing ~= nil and type(entry.managed_pricing) ~= "boolean" then
+			return `'{id}' has a managed_pricing that is not true or false`
+		end
+		if
+			entry.roblox_id ~= nil
+			and (type(entry.roblox_id) ~= "number" or entry.roblox_id <= 0 or entry.roblox_id % 1 ~= 0)
+		then
+			return `'{id}' has a roblox_id that is not a Roblox id`
+		end
+		for field in entry do
+			if not table.find(MANIFEST_FIELDS, field) then
+				return `'{id}' has an unknown field '{field}'`
+			end
+		end
+	end
+	return nil
+end
+
+local function QuoteString(value: string): string
+	local escaped = value:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t")
+	return `"{escaped}"`
+end
+
+local function FormatValue(value: any): string
+	if type(value) == "string" then
+		return QuoteString(value)
+	elseif type(value) == "boolean" then
+		return tostring(value)
+	end
+	return string.format("%d", value)
+end
+
+local function LeadingComment(source: string): string?
+	local trimmed = source:match("^%s*(.-)$") or ""
+	local level = trimmed:match("^%-%-%[(=*)%[")
+	if level then
+		local closing = `]{level}]`
+		local finish = trimmed:find(closing, 1, true)
+		if finish then
+			return trimmed:sub(1, finish + #closing - 1)
+		end
+	end
+
+	local lines = {}
+	for line in (trimmed .. "\n"):gmatch("(.-)\n") do
+		if line:match("^%-%-") then
+			table.insert(lines, line)
+		else
+			break
+		end
+	end
+	return if #lines > 0 then table.concat(lines, "\n") else nil
+end
+
+local function BuildManifest(section: string, path: string, entries: { any }): string
+	local existing = if fs.isFile(path) then fs.readFile(path) else ""
+	local header = LeadingComment(existing) or DEFAULT_HEADER[section]
+	local lines = { header, "", "return {" }
+
+	for index, entry in entries do
+		table.insert(lines, "\t{")
+		for _, field in MANIFEST_FIELDS do
+			if entry[field] ~= nil then
+				table.insert(lines, `\t\t{field} = {FormatValue(entry[field])},`)
+			end
+		end
+		table.insert(lines, "\t},")
+		if index < #entries then
+			table.insert(lines, "")
+		end
+	end
+
+	table.insert(lines, "}")
+	table.insert(lines, "")
+	return table.concat(lines, "\n")
+end
+
+local running = false
+local lastRun: { [string]: any }? = nil
+
+local function BuildState()
+	local serveConfig, configError = ServeConfig()
+	if not serveConfig then
+		return { errors = { configError } }
+	end
+
+	local paths = ServePaths(serveConfig)
+	local lock = ReadLockSnapshot(paths.lock)
+	local universe = tostring(serveConfig.upload.universe_id or "")
+	local lockMatches = lock.universe == universe
+	local errors = {}
+	if universe == "" or universe == "0" then
+		table.insert(errors, `set [upload] universe_id in {TOML_PATH}`)
+	end
+
+	local function Section(section: string)
+		local entries, readError = ReadEntries(paths[section])
+		if not entries then
+			table.insert(errors, readError)
+			return {}
+		end
+		local validation = ValidateEntries(entries)
+		if validation then
+			table.insert(errors, `{paths[section]}: {validation}`)
+		end
+
+		local rows = {}
+		for _, entry in entries do
+			local row = table.clone(entry)
+			local minted = if lockMatches then lock.ids[section][entry.id] else nil
+			row.minted_id = minted
+			row.pending = if minted then PendingFields(entry, lock.metas[section][entry.id]) else {}
+			table.insert(rows, row)
+		end
+		return rows
+	end
+
+	return {
+		universe_id = universe,
+		lock_universe = lock.universe,
+		paths = paths,
+		products = Section("products"),
+		passes = Section("passes"),
+		graveyard = serveConfig.graveyard,
+		errors = errors,
+		running = running,
+		last_run = lastRun,
+	}
+end
+
+local function SaveManifest(section: string, body: string)
+	local serveConfig, configError = ServeConfig()
+	if not serveConfig then
+		return JsonResponse(400, { error = configError })
+	end
+
+	local decodeOk, entries = pcall(serde.decode, "json", body)
+	if not decodeOk then
+		return JsonResponse(400, { error = "body is not JSON" })
+	end
+	if type(entries) == "table" and entries.entries then
+		entries = entries.entries
+	end
+
+	local validation = ValidateEntries(entries)
+	if validation then
+		return JsonResponse(400, { error = validation })
+	end
+
+	local paths = ServePaths(serveConfig)
+	fs.writeFile(paths[section], BuildManifest(section, paths[section], entries))
+	return JsonResponse(200, BuildState())
+end
+
+local function RunMint(body: string)
+	if running then
+		return JsonResponse(409, { error = "Mint is already running" })
+	end
+
+	local decodeOk, request = pcall(serde.decode, "json", body)
+	if not decodeOk or type(request) ~= "table" then
+		return JsonResponse(400, { error = "body is not JSON" })
+	end
+
+	local mode = request.mode
+	local flags: { string }
+	if mode == "dry" then
+		flags = { "--dry-run" }
+	elseif mode == "mint" or mode == "force" then
+		local serveConfig = ServeConfig()
+		local universe = serveConfig and tostring(serveConfig.upload.universe_id or "") or ""
+		if tostring(request.confirm or "") ~= universe or universe == "" then
+			return JsonResponse(400, { error = "confirm with the universe id to mint for real" })
+		end
+		flags = if mode == "force" then { "--force" } else {}
+	else
+		return JsonResponse(400, { error = "mode must be dry, mint or force" })
+	end
+
+	running = true
+	local args = { "run", SCRIPT_PATH }
+	for _, flag in flags do
+		table.insert(args, flag)
+	end
+	local execOk, result = pcall(process.exec, "lune", args)
+	running = false
+
+	lastRun = {
+		mode = mode,
+		ok = execOk and result.ok,
+		output = if execOk then result.stdout .. result.stderr else tostring(result),
+		at = os.time(),
+	}
+	return JsonResponse(200, { run = lastRun, state = BuildState() })
+end
+
+local function HandleRequest(request: any)
+	local path = request.path
+	local method = request.method
+
+	if method == "GET" and path == "/state" then
+		return JsonResponse(200, BuildState())
+	elseif method == "PUT" and (path == "/manifest/products" or path == "/manifest/passes") then
+		return SaveManifest(path:match("[^/]+$") :: string, request.body)
+	elseif method == "POST" and path == "/run" then
+		return RunMint(request.body)
+	end
+	return JsonResponse(404, { error = `no route for {method} {path}` })
+end
+
+if SERVE then
+	net.serve(SERVE_PORT, {
+		address = "http://127.0.0.1",
+		handleRequest = function(request)
+			local ok, response = pcall(HandleRequest, request)
+			if ok then
+				return response
+			end
+			return JsonResponse(500, { error = tostring(response) })
+		end,
+	})
+	print(`Mint serving {TOML_PATH} to the Studio plugin on http://127.0.0.1:{SERVE_PORT} (Ctrl+C to stop)`)
+	return
 end
 
 if not fs.isFile(TOML_PATH) then
