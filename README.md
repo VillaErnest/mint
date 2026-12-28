@@ -31,9 +31,9 @@ lune run scripts/mint             # create and update for real
 lune run scripts/mint --force     # re-send every field on everything, ignoring the lock
 ```
 
-`lune run scripts/mint serve` serves the manifests on `127.0.0.1:34890` to the
-[Mint Studio plugin](https://github.com/VillaErnest/mint-plugin), which edits them, dry-runs and
-mints from Studio. It rewrites a manifest it saves in one fixed layout, keeping the header comment.
+`lune run scripts/mint serve` serves the manifests on `127.0.0.1:34890` to a Studio plugin that
+edits them, dry-runs and mints from Studio. The plugin is not published. Serve mode rewrites a
+manifest it saves in one fixed layout, keeping the header comment.
 
 Always dry-run first. **Minting cannot be undone:** Roblox has no delete for a product or a pass.
 The most you can do is take one off sale by listing its Roblox id under `[graveyard]` in `mint.toml`.
@@ -90,3 +90,7 @@ existing store can be brought under Mint without re-creating it.
 
 What a product or pass *does* when bought is the game's own code. Mint owns the ids and the shop
 listing; the game owns the payout.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
