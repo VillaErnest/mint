@@ -595,44 +595,10 @@ local function LoadManifest(path: string): { Entry }
 		process.exit(1)
 	end
 
-	local seen: { [string]: boolean } = {}
-	for _, entry in entries :: { Entry } do
-		if type(entry.id) ~= "string" or entry.id == "" then
-			stdio.ewrite(`Error: an entry in {path} has no id\n`)
-			process.exit(1)
-		end
-
-		-- Two entries sharing an id would share a lock row, so the second would silently adopt the
-		-- first one's Roblox id and the two would be the same thing sold twice.
-		if seen[entry.id] then
-			stdio.ewrite(`Error: {path} declares '{entry.id}' twice\n`)
-			process.exit(1)
-		end
-
-		seen[entry.id] = true
-
-		if type(entry.price) ~= "number" or entry.price < 0 then
-			stdio.ewrite(`Error: '{entry.id}' in {path} has no usable price\n`)
-			process.exit(1)
-		end
-
-		if
-			entry.roblox_id ~= nil
-			and (type(entry.roblox_id) ~= "number" or entry.roblox_id <= 0 or entry.roblox_id % 1 ~= 0)
-		then
-			stdio.ewrite(`Error: '{entry.id}' in {path} has a roblox_id that is not a Roblox id\n`)
-			process.exit(1)
-		end
-
-		if entry.managed_pricing ~= nil and type(entry.managed_pricing) ~= "boolean" then
-			stdio.ewrite(`Error: '{entry.id}' in {path} has a managed_pricing that is not true or false\n`)
-			process.exit(1)
-		end
-
-		if entry.icon ~= nil and (type(entry.icon) ~= "string" or not fs.isFile(entry.icon)) then
-			stdio.ewrite(`Error: '{entry.id}' in {path} names icon '{tostring(entry.icon)}', which is not a file\n`)
-			process.exit(1)
-		end
+	local validation = ValidateEntries(entries)
+	if validation then
+		stdio.ewrite(`Error: {path}: {validation}\n`)
+		process.exit(1)
 	end
 
 	return entries :: { Entry }
